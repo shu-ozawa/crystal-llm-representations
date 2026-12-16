@@ -1,16 +1,27 @@
 # crystal-llm-representations
 
-Code for the paper: **"Input Representation and Token-Level Confidence for LLMs in Materials Property Prediction"**
+Code for the paper: **"A Controlled Comparison of Input Representations and Token-Level Confidence for Fine-Tuned LLMs in Materials Property Prediction"**
 
 ## Overview
 
-This repository provides code for fine-tuning Llama 3 models with LoRA to predict properties of inorganic crystals from text, and for scoring the predictions and the negative log-likelihood (NLL) of the predicted values. The data come from [LLM4Mat-Bench](https://github.com/vertaix/LLM4Mat-Bench).
+This repository provides code for fine-tuning Llama 3 models with LoRA to predict properties of inorganic crystals from text under one set of training settings, and for scoring the predictions and the negative log-likelihood (NLL) of the predicted values. The data come from [LLM4Mat-Bench](https://github.com/vertaix/LLM4Mat-Bench).
 
 - **Input representations**: Composition, Crystal Summary, Local Environment, Full Description, CIF
 - **Properties**: formation energy per atom and bandgap (Materials Project), bulk modulus (JARVIS-DFT)
-- **Models**: Llama-3.2-1B-Instruct, Llama-3.2-3B-Instruct, Llama-3.1-8B-Instruct, each fine-tuned with seeds 43, 44, and 45
+- **Models**: Llama-3.2-1B-Instruct, Llama-3.2-3B-Instruct, Llama-3.1-8B-Instruct, each fine-tuned with seeds 43, 44, and 45 (45 conditions, 135 fine-tuned models)
+- **Confidence score**: the integer-part mean NLL, the mean NLL over the sign, the integer digits, and the decimal point of the predicted value, evaluated by its Spearman correlation with the absolute error and by selective prediction (normalized AURC)
+
+The paper shows that the comparison depends on settings that are rarely reported: the span of the training loss, the integrity of the distributed test file, and the treatment of unparsable generations. The code fixes each of them explicitly:
+
+| Setting | Where |
+|---|---|
+| Loss over the assistant response only | `--loss_mode completion` in `src/train_lora_model.py` (step 2) |
+| Repaired Materials Project test split | `scripts/fix_test_csv_cif.py` (step 0) |
+| Parse failures, missing labels, and clamped predictions counted separately | `evaluation/evaluate_metrics.py` (step 4) |
 
 The fine-tuned LoRA adapters and training logs are available on Hugging Face: [ozashu/crystal-llm-representations](https://huggingface.co/ozashu/crystal-llm-representations)
+
+The CGCNN baseline and the test-input variants used in the space-group analysis (the space group replaced by P1, and the Crystal Summary sentence rewritten as a list without the Robocrystallographer template) are not included in this repository.
 
 ## Requirements
 
@@ -120,6 +131,8 @@ python src/train_lora_model.py \
 
 The defaults of the remaining arguments are the settings used in the paper: LoRA on the query and value projections with dropout 0.05, 6 epochs, a learning rate of 1e-4 with a cosine schedule and a warmup ratio of 0.08, AdamW with a weight decay of 0.01, a batch size of 1 with 32 gradient accumulation steps, and the loss computed over the assistant response only (`--loss_mode completion`). The rank must be given explicitly, since the default (`--lora_r 32`) is not the one adopted in the paper: `--lora_r 256 --lora_alpha 512` for 1B and 3B, and `--lora_r 128 --lora_alpha 256` for 8B. Every condition is trained with `--seed 43`, `44`, and `45`.
 
+The loss span matters for the comparison. With `--loss_mode full`, the loss is computed over the whole sequence including the prompt and is dominated by the reproduction of the long inputs; in the single-seed ablation of the paper, this removes the advantage of Full Description over Composition for the 1B model on formation energy and places CIF below Composition. Use `--loss_mode full` only to reproduce that ablation.
+
 The model is evaluated on the validation split after every epoch, and the checkpoint with the lowest validation loss is saved to `--save_adapter_dir`. A checkpoint is kept for every epoch in `--output_dir`. A sequence longer than `--max_length` (8,192 tokens) is shortened by trimming the end of the user message, which keeps the system prompt and the response intact. The date in the chat template is pinned with `--date_string` (default `26 Jul 2024`).
 
 ### 3. Run inference
@@ -209,7 +222,29 @@ run = run[run["is_first"] & run["is_labeled"] & run["parse_success"]]
 print(run[["material_id", "target", "prediction", "absolute_error", "integer_nll", "number_nll"]])
 ```
 
-The Spearman correlations and normalized AURC reported in the paper are computed from these columns.
+**Rank correlation and selective prediction of the NLL scores**
+
+`evaluate_confidence` computes the Spearman correlations and normalized AURC reported in the paper. Every runs root is passed with the test CSV its runs are scored against (see the table in step 3), and the option is repeated for every root:
+
+```bash
+python -m evaluation.evaluate_confidence \
+    --runs outputs/mp/eval_formula data/raw/llm4mat_bench/mp/test.csv \
+    --runs outputs/mp/eval_descr1st data/raw/llm4mat_bench/mp/test.csv \
+    --runs outputs/mp/eval_descr_last data/raw/llm4mat_bench/mp/test.csv \
+    --runs outputs/mp/eval_description data/raw/llm4mat_bench/mp/test.csv \
+    --runs outputs/mp/eval_cif data/raw/llm4mat_bench/mp/test_fixed.csv \
+    --runs outputs/jarvis/eval_formula data/raw/llm4mat_bench/jarvis_dft_bulk/test.csv \
+    --out_dir results/confidence
+```
+
+Repeat `--runs` for the remaining JARVIS-DFT roots. Only fine-tuned runs at the adopted rank are scored, so the run names must carry the variant `r256` for 1B and 3B and `r128` for 8B. The scores are `integer_nll` (the score of the paper), `number_nll` (the full-numeric mean NLL), `decimal_nll`, and `mean_nll` (over the whole generation). A material whose value cannot be parsed or located in the generation of any seed is dropped from every seed of that condition, and bandgap is also reported separately for metals (true value 0) and non-metals.
+
+**Outputs**
+- `confidence_by_seed.csv`: Spearman ρ, normalized AURC, and MAE ratios at 80% and 50% coverage for every run and score
+- `confidence_summary.csv`: The same metrics as the mean and standard deviation over the three seeds of each condition
+- `confidence_seed_spread.csv`: The standard deviation of the predictions over the seeds, compared with the seed mean of `integer_nll` as a ranker of the error of the mean prediction
+
+The normalized AURC is 0 when materials are kept in the order of their absolute error and 1 when they are kept at random. Materials with tied scores, such as bandgap predictions of exactly zero, are taken in random order, and the risk–coverage curve is its expectation.
 
 **Selective prediction by whole-generation NLL**
 ```bash
