@@ -1,5 +1,7 @@
 # crystal-llm-representations
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25283280.svg)](https://doi.org/10.5281/zenodo.25283280)
+
 Code for the paper: **"A Controlled Comparison of Input Representations and Token-Level Confidence for Fine-Tuned LLMs in Materials Property Prediction"**
 
 ## Overview
